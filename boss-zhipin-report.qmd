@@ -1,0 +1,534 @@
+---
+title: "BOSS直聘数据分析岗位报告"
+author: "曾伊"
+bibliography: references.bib
+csl: https://cdn.jsdelivr.net/gh/citation-style-language/styles@master/china-national-standard-gb-t-7714-2015-numeric.csl
+format:
+  pdf:
+    documentclass: ctexart
+    pdf-engine: xelatex
+    toc: true
+    linestretch: 1.3
+    mainfont: SimSun
+    fontsize: 12pt
+---
+
+```{r}
+#| include: false
+library(ggplot2)
+
+knitr::opts_chunk$set(
+  echo = FALSE, 
+  warning = FALSE, 
+  message = FALSE,
+  dev = "ragg_png" 
+)
+```
+
+# 摘要
+本报告基于 BOSS 直聘平台上七千余条数据分析相关岗位的招聘数据，旨在研究当前数据分析岗位市场的薪资情况、技能需求以及发布招聘信息的地区分布特征。面对原始数据中薪资口径不一、文本信息混杂、数据结构不一等问题，首先需要进行数据清洗与特征工程，建立了月薪中位数`(salary_mid_k)`、经验要求与技能标签等新变量。随后，通过描述性分析与多元线性回归模型进行统计分析，分析发现：一，城市间存在显著的薪资差距，北京呈现断层式领先，深圳上海紧随其后，新一线城市出现“岗位多、溢价低”的特征；二，工作经验与薪资呈现“倒U型”关系，10年以上的数据分析求职者因为技术的更新迭代面临溢价回落；三，在控制其他变量以后，学历为本科的求职者已无法产生显著溢价，而核心编程技能Python、SQL能带来显著正回报，反常的是仅要求Excel的基础却呈现负溢价。本次报告得出的结论可为数据分析求职者提供职业路径规划、技能储备优先级等实证参考，同时也为招聘公司制定合理的薪酬体系提供了对照。
+
+**关键词：** 数据分析岗位；招聘市场；薪资分析；技能需求
+
+# 研究背景数据说明
+
+## 研究背景
+本次报告的数据集来自heywhale网站开源数据，总共有两千多条有效数据。网址：https://www.heywhale.com/mw/dataset/6a241a92df66fe1f8cc2ed5e/file。近年来，随着企业数字化运营和数据驱动决策的普及，数据分析岗位从互联网行业扩展到零售、餐饮、医疗、金融、制造、环保等传统行业，岗位名称也从单一的“数据分析师”分化为BI分析师、商业分析师、数据工程师、业务数据分析师、风控数据分析师等多种类型。岗位数量和种类的增长，使得“数据分析岗位到底要求什么、值多少钱、需要哪些技能”成为求职者、招聘方和培训机构共同关心的问题。
+
+初步检查excel表格，看出整个表的数据是比较"脏"的。有的薪资表达方式不统一：同一批岗位中同时出现“11-20K”“190-240/天”“10-15K·15薪”等形式，这些形式不统一使得我们不能直接求平均。第二，技能标签是多值字段：tags字段通过逗号分隔多个标签，一个岗位对应多个技能，技能和岗位混杂在一起。第三，岗位名称不统一：同一类工作可能叫“数据分析师”“数据分析专员”“数据分析岗”“数据分析员”，需要先归类再分析。
+
+本次报告的意义在于：一方面，构建了一套针对“脏数据”的清洗与特征工程全流程，为后续的非结构化文本分析提供了方法论范式；另一方面，通过量化分析剥离混杂的因素，深刻揭示了当前数据分析人才市场的定价机制、经验溢价与技能回报，为求职者的职业规划、技能储备优先顺序，以及招聘公司的薪酬体系规定提供了可靠的实证参考。
+
+## 数据说明
+共有7个字段，如下表：
+
+表1 字段说明
+
+| 字段 | 含义 | 示例 | 主要问题 |
+|---|---|---|---|
+| company | 公司名称 | 云翼数航 | 存在同一公司多次招聘 |
+| position | 岗位名称 | 数据分析实习生 | 名称不统一，需归类 |
+| address | 工作城市 | 长沙 | 城市样本不均衡 |
+| salary | 薪资范围 | 11-20K；190-240/天；10-15K·15薪 | 单位与薪数不统一 |
+| requirements | 经验/学历/实习要求 | 3-5年本科；4天/周3个月本科 | 多类信息混在一个字段 |
+| labels | 行业标签 | 计算机软件 | 单值，部分缺失 |
+| tags | 技能/业务标签 | 大数据,数据挖掘,数据仓库 | 多值，逗号分隔，部分为空 |
+
+## 数据读入与基础清理
+原始数据共2584行。首先读入Excel，去掉所有文本列的首尾空格，`distinct`删除完全重复的行，避免同一岗位被重复计数。
+
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(ggplot2)
+
+extract_low_salary <- function(salary_str) {
+  as.numeric(str_extract(salary_str, "^[0-9.]+"))
+}
+
+# 函数2：判断该薪资是否为高薪岗位（>= 20K）
+is_high_salary <- function(salary_value) {
+  ifelse(is.na(salary_value), FALSE, salary_value >= 20)
+}
+
+# 3. 读入数据与基础清理
+jobs_raw <- read_excel("boss_jobs.xlsx")
+jobs_clean <- jobs_raw
+jobs_clean <- mutate(jobs_clean, across(where(is.character), str_trim))
+jobs_clean <- distinct(jobs_clean)
+```
+清洗后保留了 `r nrow(jobs_clean)` 行，删除重复的`r nrow(jobs_raw) - nrow(jobs_clean)` 行。
+
+# 描述性分析
+
+## 薪资解析
+`salary` 中格式不统一，有`10-15K·15薪`、`190-240/天`、`2-3K` 等等。所以要把薪资拆成：类型（月薪、日薪和其他）、区间下限、区间上限、月薪中点、几薪。`case_when`从上往下匹配，**只有月薪岗位计算中点，日薪岗位记为缺失**，不混入月薪均值。
+
+```{r}
+jobs_clean <- mutate(jobs_clean,
+  salary_type = case_when(
+    str_detect(salary, "K") ~ "月薪",
+    str_detect(salary, "/天") ~ "日薪",
+    TRUE ~ "其他"
+  ),
+  salary_low  = extract_low_salary(salary),
+  salary_high = as.numeric(str_extract(salary, "(?<=-)[0-9.]+(?=K)")),
+  salary_mid_k = if_else(salary_type == "月薪", (salary_low + salary_high) / 2, NA_real_),
+  salary_months = as.numeric(str_extract(salary, "(?<=·)[0-9]+(?=薪)"))
+) %>%
+  mutate(is_high = is_high_salary(salary_mid_k))
+```
+
+`str_extract(salary,"^[0-9.]+")`表示从开头读取连续的数字和小数点。`salary_high`则提取区间上限，即最高薪资，月薪和日薪分开算
+
+```{r}
+jobs_clean %>%
+  count(salary_type) %>%
+  knitr::kable(caption = "薪资类型分布")
+```
+
+## 经验学历解析
+本步用关键词匹配拆出经验变量`exp`和学历变量`edu`。匹配顺序从特殊到一般（先“经验不限”“在校/应届”“实习”，再按年限从长到短），避免误归类。
+
+```{r}
+jobs_clean <- mutate(jobs_clean,
+  exp = case_when(
+    str_detect(requirements, "经验不限") ~ "经验不限",
+    str_detect(requirements, "在校/应届|应届生") ~ "在校/应届",
+    str_detect(requirements, "天/周") ~ "实习",
+    str_detect(requirements, "10年以上") ~ "10年以上",
+    str_detect(requirements, "5-10年") ~ "5-10年",
+    str_detect(requirements, "3-5年") ~ "3-5年",
+    str_detect(requirements, "1-3年") ~ "1-3年",
+    str_detect(requirements, "1年以内") ~ "1年以内",
+    TRUE ~ "其他"
+  ),
+  edu = case_when(
+    str_detect(requirements, "学历不限") ~ "学历不限",
+    str_detect(requirements, "博士") ~ "博士",
+    str_detect(requirements, "硕士") ~ "硕士",
+    str_detect(requirements, "本科") ~ "本科",
+    str_detect(requirements, "大专") ~ "大专",
+    str_detect(requirements, "高中") ~ "高中",
+    str_detect(requirements, "中专/中技") ~ "中专/中技",
+    TRUE ~ "其他"
+  )
+)
+```
+
+技能标签拆分：
+
+`tags` 是逗号分隔的多值字段，包含技能和岗位名称，如 `大数据,数据挖掘,数据仓库`。本步按逗号拆成一行一个标签，并去掉空值，得到长表 `tags_long`，用于后续操作。
+
+```{r}
+tags_long <- jobs_clean %>%
+  select(company, position, address, tags) %>%
+  separate_rows(tags, sep = ",") %>%
+  mutate(tags = str_trim(tags)) %>%
+  filter(!is.na(tags), tags != "")
+```
+
+拆分后共 `r nrow(tags_long)` 条“岗位-标签”记录。
+
+## 岗位分布
+数据清洗后共保留 `r nrow(jobs_clean)` 条岗位记录，覆盖 `r n_distinct(jobs_clean$address)` 个城市,如Fig1。
+
+```{r}
+#| fig-cap: "岗位数量最多的10个城市"
+jobs_clean %>%
+  count(address, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(address, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(x = "城市", y = "岗位数") +
+  theme_minimal()
+```
+从这个简单的直方图可以看出，数据分析岗位大多分布在北上广等这些一二线城市。因为大城市往往是公司总部的聚集地，一些小的公司由于业务不多而不需要专门的数据分析师来分析自己的业务数据，对于一些大公司，每天产生的数据繁多，所以公司的决策者需要专门的数据分析师来清洗可视化数据，方便更好的做出决策，所以数据分析师的岗位往往出现在大厂。下面的Fig2列出了岗位数量最多的10家公司，也可以印证这句话。
+
+```{r}
+#| fig-cap: "招聘岗位数最多的10家公司"
+jobs_clean %>%
+  count(company, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(company, n), y = n)) +
+  geom_col(fill = "tomato") +
+  coord_flip() +
+  labs(x = "公司", y = "岗位数") +
+  theme_minimal()
+```
+
+```{r}
+exclude_tags <- c(
+  "数据分析师", "数据分析", "数据分析专员", "数据分析岗",
+  "数据分析工程师", "数据分析经理", "数据分析主管",
+  "数据分析专家", "数据分析员", "数据分析方向",
+  "数据分析挖掘", "数据分析管理", "数据分析师助理",
+  "商业分析", "商业数据分析", "业务分析", "业务数据分析"
+)
+
+tags_skill <- filter(tags_long, !tags %in% exclude_tags)
+#| fig-cap: "出现频率最高的15个技能标签"
+#| fig.height: 5
+skill_top15 <- tags_skill %>% count(tags, sort = TRUE) %>% slice_head(n = 15)
+
+ggplot(skill_top15, aes(x = reorder(tags, n), y = n)) +
+  geom_segment(aes(x = tags, xend = tags, y = 0, yend = n), color = "grey70") +
+  geom_point(aes(color = n), size = 3.5) +
+  scale_color_gradient(low = "lightblue", high = "darkblue") +
+  coord_flip() +
+  labs(x = "技能", y = "出现次数", color = "出现次数") +
+  theme_minimal() +
+  theme(legend.position = "none") #隐藏图例
+```
+刚开始选择`tags_long`，但是发现画出的图中包含“数据分析师，数据分析”等岗位名称标签，这些不是技能需要去除，所以选用`tags_skill`来画得到上图。从图可以看出，排名前三的分别是：数据挖掘，SQL，Python。还包括一些需要的软件技能，注意到R语言技能标签出现次数最少，这是为什么？同样是分析工具为什么Python更受hr的喜欢，在中国，根据《2025中国数据分析行业人才指数报告》，Python在技能需求中占比20.95%，而R语言仅占0.21%[@chinacpda2025]。同样在美国，2025年初LinkedIn的数据岗位中，提及Python的约130,000个，提及R的仅约11,000个，比例接近10:1。虽然我的样本数据不大，但也反映了这个趋势。本样本的岗位主要集中在互联网、电商、新一线城市的分析岗，这类岗位的核心诉求是机器学习应用和团队协作，Python在这些方面有压倒性的优势，因为它是一门通用语言，能无缝接入生产环境。R语言的价值则主要在制药临床统计、生物信息、学术研究等需要深度统计建模的领域。因此，本次报告技能词频的结论应理解为：对样本所代表的互联网及通用商业分析岗位的描述，不能直接推广到所有的数据分析细分方向。
+
+## 薪资分析
+月薪岗位共 `r sum(!is.na(jobs_clean$salary_mid_k))` 条，平均月薪中点约 `r round(mean(jobs_clean$salary_mid_k, na.rm = TRUE), 1)` K。查看其薪资分布图Fig3：
+
+```{r}
+#| fig-cap: "月薪岗位薪资分布（K/月）"
+salary_data <- filter(jobs_clean, !is.na(salary_mid_k))
+
+ggplot(salary_data, aes(x = salary_mid_k)) +
+  geom_histogram(binwidth = 2, fill = "steelblue", color = "white") +
+  labs(x = "月薪中点（K）", y = "岗位数") +
+  theme_minimal()
+```
+salary_mid_k是一个薪资区间的中点，
+由于原始数据提供的多为薪资区间，无法直接进行统计计算。本报告提取区间的上下限，计算其算术平均值作为该岗位的月薪中点，公式如下：
+$$
+Salary_{mid} = \frac{Salary_{low} + Salary_{high}}{2}
+$$
+
+其中，$Salary_{low}$为区间下限，$Salary_{high}$ 为区间上限。只有月薪岗位计算中点，日薪岗位记为缺失，不计入月薪均值。
+
+这样处理方便画图，可以看出总体薪资呈现右尾分布，说明绝大多数薪资集中在5-10k之间，50k以上的岗位很少，所以需要注意，平均薪资很容易被少数极高薪的大佬拉高。所以，右尾分布使得平均值解释作用降低，还要结合中位数来看，中位数更能代表“普通数据分析师”的真实收入。另外可以看出整个图呈现的是双峰分布，除了 5K–10K 的第一波高峰，在 20K–30K 之间又隆起了，说明市场存在了分层，得出数据分析不是一个“平均涨薪”的行业，跨越了某个经验门槛（比如从 1-3年 进阶到 3-5年），薪资会有一波极其明显的跳涨。另外在30k这里突然”高耸“，说明大多数企业在招聘时会选择高度统一的薪资区间标价，许多大厂的标准资深岗标价是 25-35K，其中点恰好就是 30K；或者 20-40K，中点也是 30K。因为算法统一计算中点，导致大量岗位在30K处“撞车”。这反映出大厂/头部企业有一套标准化的薪资定级体系（如对标阿里P6/P7），而中小公司的薪资则是“一岗一议”。
+
+```{r}
+#| fig-cap: "不同经验的月薪分布（boxplot）"
+#| fig.height: 4.5
+exp_data <- filter(jobs_clean, !is.na(salary_mid_k), exp != "其他")
+exp_levels <- c("在校/应届", "经验不限", "1年以内", "1-3年", "3-5年", "5-10年", "10年以上")
+exp_data <- mutate(exp_data, exp = factor(exp, levels = exp_levels))
+
+ggplot(exp_data, aes(x = exp, y = salary_mid_k, fill = exp)) +
+  geom_boxplot(alpha = 0.7, outlier.color = "red", outlier.size = 1) +
+  coord_flip() +
+  scale_fill_viridis_d(option = "mako", guide = "none") + 
+  labs(x = "经验要求", y = "月薪中点（K）") +
+  theme_minimal() +
+  theme(panel.grid.major.y = element_blank())
+```
+从这个箱线图可以看出薪资与经验呈现严格的正相关关系，在校/应届和1年以内的起薪基本被压在 10K 以下；一旦跨入 1-3年，中位数显著抬升；而到了 3-5年 和 5-10年，中位数更是跃升到了 20K-30K 的区间，说明数据分析这个职业上升空间还是比较可观的。但是图中有个反常点，经验10年以上的薪资没有5-10年的高，这是为什么？这一现象与劳动经济学中的经典发现一致：基于明瑟收入方程的实证研究反复证实，工作经验对收入的影响并非线性递增，而是呈现倒U型关系[@wang2024;@zhang2019]。为何在数据分析这类技术密集型行业，为何拐点会来得更早？核心机制在于技能过时（Skill Obsolescence）。Deming和Noray的研究指出，当职业技能更新速度加快时，旧经验的回报会被持续侵蚀，导致年龄-收入曲线趋于扁平化[@deming2020]。证研究进一步发现，高工龄劳动者若技能不足，会遭受更大的“工资惩罚”，且单纯转换工作并不能使其摆脱工资下降的困境 [@ning2026]。
+
+这里“3-5年”和“10年以上”的箱体极长，且"3-5年"上方存在异常值点。这也解释了上一张直方图里“右尾”的来源：极少部分头部企业或核心算法岗位开出了极其丰厚的薪资预算，因此拉高了整体的平均标价。同时，同一门槛下的巨大箱体跨度，也反映了受公司规模、行业（如互联网/金融）的影响，企业开出的招聘预算存在极大的个体差异，企业的所在城市也使这种差异变大。说明对于求职者来说，经验只是敲门砖，选对行业和城市才是提升薪酬的关键。下面再看学历与薪资的关系，如图Fig4。
+
+```{r}
+#| fig-cap: "不同学历要求的平均月薪"
+edu_data <- filter(jobs_clean, !is.na(salary_mid_k), edu != "其他")
+edu_summary <- summarise(group_by(edu_data, edu), 平均月薪 = mean(salary_mid_k), 岗位数 = n())
+edu_summary <- filter(edu_summary, 岗位数 >= 5)
+
+# 指定顺序
+edu_levels <- c("中专/中技", "高中", "学历不限", "大专", "本科", "硕士")
+edu_summary <- mutate(edu_summary, edu = factor(edu, levels = edu_levels))
+
+ggplot(edu_summary, aes(x = 平均月薪, y = edu)) +  # 注意这里 x 和 y 的位置换了
+  geom_col(fill = "tomato", width = 0.6) +
+  labs(y = "学历要求", x = "平均月薪（K）") +
+  theme_minimal()
+```
+从学历与月薪条形图看出，数据分析岗位的薪资与学历总体上呈现出正相关，硕士和本科稳居第一梯队，而大专和中专的薪资急剧下降。说明在当下数据分析招聘市场中，达到本科学历是高薪门槛。而令人意外的是，“学历不限”岗位的均值甚至高于大专，而且高中学历的薪资也略高于大专。这反映了招聘市场的两极分化：标注“学历不限”的岗位中，可能混杂了提成极高的业务岗，核心价值在于业务资源和实战经验而非学历证书；而“大专”岗位多被局限在基础数据录入、客服外包等低附加值环节。说明当学历存在短板时，过硬的业务能力和实战经验才是打破薪资天花板的关键。
+```{r}
+#| fig-cap: "各城市数据分析岗位数量与薪资分布"
+#| fig.height: 4.5
+library(ggrepel) 
+
+city_summary <- jobs_clean %>%
+  filter(!is.na(salary_mid_k)) %>%
+  group_by(address) %>%
+  summarise(
+    岗位数 = n(),
+    平均薪资 = mean(salary_mid_k),
+    高薪岗位数 = sum(salary_mid_k >= 20)
+  ) %>%
+  filter(岗位数 >= 10) 
+
+ggplot(city_summary, aes(x = 岗位数, y = 平均薪资, size = 高薪岗位数, color = address)) +
+  geom_point(alpha = 0.7, stroke = 1) +
+  geom_text_repel(aes(label = address), size = 3.5, 
+                  box.padding = 0.5, point.padding = 0.5, 
+                  show.legend = FALSE) +
+  scale_size_continuous(range = c(4, 12)) +
+  scale_color_viridis_d(guide = "none") + 
+  guides(
+    color = "none", 
+    size = guide_legend(override.aes = list(color = "grey50", alpha = 0.8))
+  ) +
+  labs(x = "岗位总数（个）", y = "平均月薪（K）") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+该气泡图将岗位数量，月薪水平和高薪岗位三者结合在了一起。在右上角区域。北京以最高的岗位数（超250个）、最高的平均薪资（约30K）和最大的气泡（大量20K以上高薪岗）独占鳌头。上海、深圳、杭州紧随其后说明高薪的大厂（如字节、腾讯、阿里、拼多多等）和金融机构高度集中在这几个地区，支撑起庞大的高薪岗位需求。右下角的南京、成都和广州的岗位总数极高（南京甚至和北京一样多，达到了250个左右），但平均薪资却断崖式下跌，在10K-12K左右，且高薪气泡非常小，说明这些新一线城市（如成都、南京）虽然岗位需求旺盛，但当地的产业结构依然以成本敏感型业务（如客服、审核、外包、传统行业基础报表）为主，缺乏核心的算法/AI研发或大厂总部，难找到高薪的工作。中文实证研究同样指出了这一现象。
+
+可以得出，数[@lu2025]据分析是一个具有极强“地域属性”的职业。如果想要追求高薪与职业天花板，北上深杭是必选项；若优先考虑生活成本与入行门槛，成都、武汉等新一线城市仍可作为初级跳板，但需清醒认识到，在当地想要完成“从执行层到决策层”的跨越，难度远高于头部城市。
+
+# 多元回归
+为了排除各因素之间的干扰，准确评估城市、经验、学历和技能对薪资的“净效应”，本次选择构建多元线性回归模型。模型以北京、在校/应届、中专/中技、无技能要求的岗位为基准组。因为在这个模型里，R自动按字母顺序，把“北京”设成了城市的靶子，把“在校/应届”设成了经验的靶子，其回归方程如下：
+
+$$
+Salary_i = \beta_0 + \sum_{k=1}^{m} \beta_k City_{ik} + \sum_{j=1}^{n} \gamma_j Exp_{ij} + \sum_{p=1}^{q} \delta_p Edu_{ip} + \alpha_1 SQL_i + \alpha_2 Python_i + \alpha_3 Excel_i + \varepsilon_i
+$$
+
+**变量说明：**
+
+* $Salary_i$ 为第 $i$ 个岗位的月薪中点；
+
+* $\beta_0$ 为截距项（就是基准组：北京、应届生、中专、无技能要求的起薪，回归结果中约为 17.15K）；
+
+* $City_{ik}$、$Exp_{ij}$、$Edu_{ip}$ 分别表示城市、经验、学历的虚拟变量，其系数 $\beta_k$、$\gamma_j$、$\delta_p$ 表示相对基准组的薪资溢价或折价；
+
+* $SQL_i$、$Python_i$、$Excel_i$ 为技能的虚拟变量（1 表示岗位要求该技能，0 表示不要求），系数 $\alpha$ 表示掌握该技能的边际薪资回报；
+
+* $\varepsilon_i$ 是随机误差项。
+
+```{r}
+reg_data <- filter(jobs_clean, !is.na(salary_mid_k))
+reg_data$exp <- factor(reg_data$exp, levels = c("在校/应届", "1年以内", "1-3年", "3-5年", "5-10年", "10年以上", "经验不限"))
+reg_data$edu <- factor(reg_data$edu, levels = c("中专/中技", "高中", "大专", "本科", "硕士"))
+reg_data$address <- factor(reg_data$address)
+
+reg_data$has_sql <- as.integer(str_detect(reg_data$tags, "SQL"))
+reg_data$has_python <- as.integer(str_detect(reg_data$tags, "Python"))
+reg_data$has_excel <- as.integer(str_detect(reg_data$tags, "Excel"))
+
+# 多元线性回归
+model1 <- lm(salary_mid_k ~ address + exp + edu + has_sql + has_python + has_excel, data = reg_data)
+summary(model1)
+```
+这里R默认挑的基准组是：北京、在校/应届、中专/中技、不需要任何技能（没有SQL/Python/Excel）一个这样的人找工作起薪是17.1485k。但是作为读者看到这个数字肯定觉得不靠谱，毕竟这个工资实在不符合当下普遍情况，事实上，它Rstudio用那 2500 多条真实数据，画了一条“最佳拟合线”计算出来的截距,也就是$\beta_0$，我们需要知道的是虽然 17K 这个数字不符合现实，但它算出来的差值却是是非常真实且可靠的，所以可以把17k理解为一个数学上的参考基准，没有实际含义。这一处理方式在计量经济学中是解释虚拟变量回归的标准做法，它衡量的是在保持经验、学历、技能等其他变量不变情况下，该组与基准组之间的平均差异。下面的都是依据截距来变化的，在城市部分，可以看出如果两个求职者，学历、经验、技能一模一样，如果在南京找工作，HR开出的薪资比在北京要低14.35K。哪怕是在上海和深圳，也要比北京低4-5K。且p值极小，统计上显著，说明城市对薪资的影响是决定性的[@lu2025]。在经验方面，从1-3年(+3.26)到3-5年(+8.74)再到5-10年(+17.29)，一路都是上升；但到了10年以上，突然掉到了+14.95，这对应于之前的“明瑟倒U型曲线”。10年以上的p值=1.13e-06，统计上显著。这说明市场对资深人士的定价确实存在“技能折旧”。在学历方面。高中（p=0.64）、大专（p=0.93）、本科（p=0.27），全都不显著（因为没有星号）。只有硕士（+7.77）是显著的（两颗星），为什么本科生不显著？分析到这份数据里80%都是本科，当大家都在“卷”本科学历时，本科就变成了“及格线”而不是“溢价项”。但硕士依然是稀缺的敲门砖，与近期研究“学历对数据分析师薪资的影响并不明显”的发现相呼应。在技能要求方面，有一个异常的点，has_excel竟然出现了负数，而且p值极小，说明标有Excel的岗位，不仅不加分，反而比什么都不要求的岗位，薪水还低了1.73K，说明如果HR还在招聘要求里写“精通Excel”，往往意味着这工作就是个做表格的底层打杂，根本用不到高深的算法和分析软件。而写“要求Python/SQL”的，才是真正在做数据分析的核心岗业。技能分层数据则揭示了其成因：以Excel为核心要求的“报表型”岗位供需比高达3.5:1，属于严重过剩的低附加值[@yu2023glm]。
+
+最后看到Multiple R-squared = 0.6302，说明模型解释了数据中 63% 的薪资差异，F统计量的值F-statistic p-value < 2.2e-16：表示模型整体是高度成立的。城市决定了薪资的下限，经验决定了薪资的上限（且存在10年拐点），而学历在本科阶段已无法拉开差距，和大专几乎一样，但本科学历仍是敲门砖，真正的溢价转移到了核心技能（Python/SQL）和更高学历（硕士）上。
+
+# 总结
+
+综合上述描述性分析与回归分析，本报告对数据分析招聘市场的现状得出以下核心结论：
+
+1. **地域溢价显著，选对城市尤其重要**：城市对薪资的决定性影响极其重要。北京、上海、深圳等一线城市不仅岗位基数大，且高薪岗位高度集聚；而以成都、南京为代表的新一线城市虽然岗位需求旺盛，但薪资上限低，晋升空间也不如北京的高。对于追求职业上限的求职者，冲一线城市大厂仍是首选，也就是人们经常说的"大城市机会多"；若考虑生活性价比，新一线城市也可作为入行跳板，但如果你想长期从事该行业，还需要考虑晋升空间的问题。
+2. **持续更新技能，防止与时代脱轨**：经验回报在5-10年达到峰值后出现拐点。说明在技术迭代极快的数据分析行业，靠吃老本无法维持高薪，资深的从业者必须具备向管理岗、算法专家等复合型业务架构转型的能力，不断更新自己的技术。
+3. **学历仅是敲门砖，硬技能才是硬通货**：由于目前的就业形式，本科学历在当下的数据分析市场已成为基本要求。从本次报告中可以得出作为求职者应优先夯实SQL、Python等底层能力，并尽早深入业务场景（如电商、金融）积累实战经验；警惕滞留在“Excel报表流水线”的低附加值陷阱。
+
+总体来说，数据分析并非是一个“平均涨薪”的行业，而是一个强地域属性、强技能壁垒的进阶型职业。求职者需结合自身优势，选择正确的城市、学会正确的技能，才能实现个人价值的最大化。
+
+# 附录
+
+## 附录 A：R语言核心代码
+以下为本报告核心数据清洗与回归分析代码（完整代码见提交的 `.R` 文件）：
+```r
+library(readxl)
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(ggplot2)
+
+extract_low_salary <- function(salary_str) {
+  as.numeric(str_extract(salary_str, "^[0-9.]+"))
+}
+
+# 函数2：判断该薪资是否为高薪岗位（>= 20K）
+is_high_salary <- function(salary_value) {
+  ifelse(is.na(salary_value), FALSE, salary_value >= 20)
+}
+
+# 3. 读入数据与基础清理
+jobs_raw <- read_excel("boss_jobs.xlsx")
+jobs_clean <- jobs_raw
+jobs_clean <- mutate(jobs_clean, across(where(is.character), str_trim))
+jobs_clean <- distinct(jobs_clean)
+jobs_clean <- mutate(jobs_clean,
+  salary_type = case_when(
+    str_detect(salary, "K") ~ "月薪",
+    str_detect(salary, "/天") ~ "日薪",
+    TRUE ~ "其他"
+  ),
+  salary_low  = extract_low_salary(salary),
+  salary_high = as.numeric(str_extract(salary, "(?<=-)[0-9.]+(?=K)")),
+  salary_mid_k = if_else(salary_type == "月薪", (salary_low + salary_high) / 2, NA_real_),
+  salary_months = as.numeric(str_extract(salary, "(?<=·)[0-9]+(?=薪)"))
+) %>%
+  mutate(is_high = is_high_salary(salary_mid_k))
+jobs_clean %>%
+  count(salary_type) %>%
+  knitr::kable(caption = "薪资类型分布")
+jobs_clean <- mutate(jobs_clean,
+  exp = case_when(
+    str_detect(requirements, "经验不限") ~ "经验不限",
+    str_detect(requirements, "在校/应届|应届生") ~ "在校/应届",
+    str_detect(requirements, "天/周") ~ "实习",
+    str_detect(requirements, "10年以上") ~ "10年以上",
+    str_detect(requirements, "5-10年") ~ "5-10年",
+    str_detect(requirements, "3-5年") ~ "3-5年",
+    str_detect(requirements, "1-3年") ~ "1-3年",
+    str_detect(requirements, "1年以内") ~ "1年以内",
+    TRUE ~ "其他"
+  ),
+  edu = case_when(
+    str_detect(requirements, "学历不限") ~ "学历不限",
+    str_detect(requirements, "博士") ~ "博士",
+    str_detect(requirements, "硕士") ~ "硕士",
+    str_detect(requirements, "本科") ~ "本科",
+    str_detect(requirements, "大专") ~ "大专",
+    str_detect(requirements, "高中") ~ "高中",
+    str_detect(requirements, "中专/中技") ~ "中专/中技",
+    TRUE ~ "其他"
+  )
+)
+tags_long <- jobs_clean %>%
+  select(company, position, address, tags) %>%
+  separate_rows(tags, sep = ",") %>%
+  mutate(tags = str_trim(tags)) %>%
+  filter(!is.na(tags), tags != "")
+#| fig-cap: "岗位数量最多的10个城市"
+jobs_clean %>%
+  count(address, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(address, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(x = "城市", y = "岗位数") +
+  theme_minimal()
+#| fig-cap: "招聘岗位数最多的10家公司"
+jobs_clean %>%
+  count(company, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(company, n), y = n)) +
+  geom_col(fill = "tomato") +
+  coord_flip() +
+  labs(x = "公司", y = "岗位数") +
+  theme_minimal()
+exclude_tags <- c(
+  "数据分析师", "数据分析", "数据分析专员", "数据分析岗",
+  "数据分析工程师", "数据分析经理", "数据分析主管",
+  "数据分析专家", "数据分析员", "数据分析方向",
+  "数据分析挖掘", "数据分析管理", "数据分析师助理",
+  "商业分析", "商业数据分析", "业务分析", "业务数据分析"
+)
+
+tags_skill <- filter(tags_long, !tags %in% exclude_tags)
+#| fig-cap: "出现频率最高的15个技能标签"
+#| fig.height: 5
+skill_top15 <- tags_skill %>% count(tags, sort = TRUE) %>% slice_head(n = 15)
+
+ggplot(skill_top15, aes(x = reorder(tags, n), y = n)) +
+  geom_segment(aes(x = tags, xend = tags, y = 0, yend = n), color = "grey70") +
+  geom_point(aes(color = n), size = 3.5) +
+  scale_color_gradient(low = "lightblue", high = "darkblue") +
+  coord_flip() +
+  labs(x = "技能", y = "出现次数", color = "出现次数") +
+  theme_minimal() +
+  theme(legend.position = "none") #隐藏图例
+#| fig-cap: "月薪岗位薪资分布（K/月）"
+salary_data <- filter(jobs_clean, !is.na(salary_mid_k))
+
+ggplot(salary_data, aes(x = salary_mid_k)) +
+  geom_histogram(binwidth = 2, fill = "steelblue", color = "white") +
+  labs(x = "月薪中点（K）", y = "岗位数") +
+  theme_minimal()
+#| fig-cap: "不同经验档位的月薪分布（箱线图）"
+#| fig.height: 4.5
+exp_data <- filter(jobs_clean, !is.na(salary_mid_k), exp != "其他")
+exp_levels <- c("在校/应届", "经验不限", "1年以内", "1-3年", "3-5年", "5-10年", "10年以上")
+exp_data <- mutate(exp_data, exp = factor(exp, levels = exp_levels))
+
+ggplot(exp_data, aes(x = exp, y = salary_mid_k, fill = exp)) +
+  geom_boxplot(alpha = 0.7, outlier.color = "red", outlier.size = 1) +
+  coord_flip() +
+  scale_fill_viridis_d(option = "mako", guide = "none") + 
+  labs(x = "经验要求", y = "月薪中点（K）") +
+  theme_minimal() +
+  theme(panel.grid.major.y = element_blank())
+#| fig-cap: "不同学历要求的平均月薪"
+edu_data <- filter(jobs_clean, !is.na(salary_mid_k), edu != "其他")
+edu_summary <- summarise(group_by(edu_data, edu), 平均月薪 = mean(salary_mid_k), 岗位数 = n())
+edu_summary <- filter(edu_summary, 岗位数 >= 5)
+
+# 指定顺序
+edu_levels <- c("中专/中技", "高中", "学历不限", "大专", "本科", "硕士")
+edu_summary <- mutate(edu_summary, edu = factor(edu, levels = edu_levels))
+
+ggplot(edu_summary, aes(x = 平均月薪, y = edu)) +  # 注意这里 x 和 y 的位置换了
+  geom_col(fill = "tomato", width = 0.6) +
+  labs(y = "学历要求", x = "平均月薪（K）") +
+  theme_minimal()
+#| fig-cap: "各城市数据分析岗位数量与薪资分布"
+#| fig.height: 4.5
+# 如果没安装 ggrepel 包，请先在控制台运行 install.packages("ggrepel")
+library(ggrepel) 
+
+city_summary <- jobs_clean %>%
+  filter(!is.na(salary_mid_k)) %>%
+  group_by(address) %>%
+  summarise(
+    岗位数 = n(),
+    平均薪资 = mean(salary_mid_k),
+    高薪岗位数 = sum(salary_mid_k >= 20)
+  ) %>%
+  filter(岗位数 >= 10) 
+
+ggplot(city_summary, aes(x = 岗位数, y = 平均薪资, size = 高薪岗位数, color = address)) +
+  geom_point(alpha = 0.7, stroke = 1) +
+  geom_text_repel(aes(label = address), size = 3.5, 
+                  box.padding = 0.5, point.padding = 0.5, 
+                  show.legend = FALSE) +
+  scale_size_continuous(range = c(4, 12), name = "20K以上\n高薪岗数量") +
+  scale_color_viridis_d(guide = "none") + 
+  guides(
+    color = "none", 
+    size = guide_legend(override.aes = list(color = "grey50", alpha = 0.8))
+  ) +
+  labs(x = "岗位总数（个）", y = "平均月薪（K）") +
+  theme_minimal() +
+  theme(legend.position = "right")
+reg_data <- filter(jobs_clean, !is.na(salary_mid_k))
+reg_data$exp <- factor(reg_data$exp, levels = c("在校/应届", "1年以内", "1-3年", "3-5年", "5-10年", "10年以上", "经验不限"))
+reg_data$edu <- factor(reg_data$edu, levels = c("中专/中技", "高中", "大专", "本科", "硕士"))
+reg_data$address <- factor(reg_data$address)
+reg_data$has_sql <- as.integer(str_detect(reg_data$tags, "SQL"))
+reg_data$has_python <- as.integer(str_detect(reg_data$tags, "Python"))
+reg_data$has_excel <- as.integer(str_detect(reg_data$tags, "Excel"))
+model1 <- lm(salary_mid_k ~ address + exp + edu + has_sql + has_python + has_excel, data = reg_data)
+summary(model1)
+```
+
+## 附录 B：AI 使用声明
+本人使用生成式 AI 工具；工具名称为Deepseek，用途为辅助修正 LaTeX 格式、润色语言；涉及部分为文字语法修正与排版。本人已独立完成并核验数据分析、R程序和结论。
+
+## 附录 C：查重与 AIGC 检测报告
+![查重报告截图](chachong.png){width=80%}
+
+![AIGC检测结果截图](aigc.png){width=80%}
+
+# 参考文献
